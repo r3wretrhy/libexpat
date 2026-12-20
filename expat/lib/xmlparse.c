@@ -60,6 +60,7 @@
    Copyright (c) 2026      Junki Lee <junkilee80@gmail.com>
    Copyright (c) 2026      Shani Yosef <shani.yosef@echo.ai>
    Copyright (c) 2026      Pu Cheng <geekshampoo@qq.com>
+   Copyright (c) 2026      Zhaoqi Xu <lzy00419@outlook.com>
    Licensed under the MIT license:
 
    Permission is  hereby granted,  free of charge,  to any  person obtaining
@@ -433,8 +434,20 @@ typedef struct open_internal_entity {
   ENTITY *entity;
   int startTagLevel;
   bool betweenDecl; /* WFC: PE Between Declarations */
+  /* Leading U+0020 of XML 1.0 section 4.4.8 not yet fed for this inclusion. */
+  bool inclusionLeadPending;
   enum EntityType type;
 } OPEN_INTERNAL_ENTITY;
+
+/* Synthetic spaces around a parameter-entity inclusion (XML 1.0 4.4.8).
+   buf is the temporary buffer; text is the slice that is real replacement
+   text. NULL buf means the clip is inactive. */
+typedef struct {
+  const char *buf;
+  const char *bufEnd;
+  const char *text;
+  const char *textEnd;
+} PE_INCLUSION_PAD;
 
 enum XML_Account {
   XML_ACCOUNT_DIRECT,           /* bytes directly passed to the Expat parser */
@@ -806,6 +819,7 @@ struct XML_ParserStruct {
   OPEN_INTERNAL_ENTITY *m_openAttributeEntities;
   OPEN_INTERNAL_ENTITY *m_openValueEntities;
   OPEN_INTERNAL_ENTITY *m_freeEntities;
+  PE_INCLUSION_PAD m_peInclusionPad;
   XML_Bool m_defaultExpandInternalEntities;
   int m_tagLevel;
   ENTITY *m_declEntity;
@@ -1627,6 +1641,7 @@ parserInit(XML_Parser parser, const XML_Char *encodingName, bool isReset) {
   parser->m_openInternalEntities = NULL;
   parser->m_openAttributeEntities = NULL;
   parser->m_openValueEntities = NULL;
+  memset(&parser->m_peInclusionPad, 0, sizeof(parser->m_peInclusionPad));
   parser->m_defaultExpandInternalEntities = XML_TRUE;
   parser->m_tagLevel = 0;
   parser->m_tagStack = NULL;
@@ -5916,6 +5931,33 @@ entityValueProcessor(XML_Parser parser, const char *s, const char *end,
 
 #endif /* XML_DTD */
 
+/* Shrink [from, to) to the real replacement text when it lies in the padded
+   inclusion buffer. Returns 0 when only synthetic spaces remain. */
+static int
+clipPeInclusionPadding(XML_Parser parser, const char **fromPtr,
+                       const char **toPtr) {
+  const PE_INCLUSION_PAD *const pad = &parser->m_peInclusionPad;
+  if (pad->buf == NULL)
+    return 1;
+
+  const char *from = *fromPtr;
+  const char *to = *toPtr;
+  const uintptr_t start = (uintptr_t)from;
+  const uintptr_t stop = (uintptr_t)to;
+  if (start < (uintptr_t)pad->buf || stop > (uintptr_t)pad->bufEnd
+      || stop < start)
+    return 1;
+  if (start < (uintptr_t)pad->text)
+    from = pad->text;
+  if (stop > (uintptr_t)pad->textEnd)
+    to = pad->textEnd;
+  if ((uintptr_t)from >= (uintptr_t)to)
+    return 0;
+  *fromPtr = from;
+  *toPtr = to;
+  return 1;
+}
+
 static enum XML_Error
 prologProcessor(XML_Parser parser, const char *s, const char *end,
                 const char **nextPtr) {
@@ -6032,11 +6074,16 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
     case XML_ROLE_TEXT_DECL: // bytes accounted in processXmlDecl
 #  endif
       break;
-    default:
-      if (! accountingDiffTolerated(parser, tok, s, next, __LINE__, account)) {
+    default: {
+      const char *accountFrom = s;
+      const char *accountTo = next;
+      if (clipPeInclusionPadding(parser, &accountFrom, &accountTo)
+          && ! accountingDiffTolerated(parser, tok, accountFrom, accountTo,
+                                       __LINE__, account)) {
         accountingOnAbort(parser, 0, __LINE__);
         return XML_ERROR_AMPLIFICATION_LIMIT_BREACH;
       }
+    } break;
     }
 #endif
     switch (role) {
@@ -7639,6 +7686,7 @@ processEntity(XML_Parser parser, ENTITY *entity, bool betweenDecl,
   openEntity->type = type;
   openEntity->startTagLevel = parser->m_tagLevel;
   openEntity->betweenDecl = betweenDecl;
+  openEntity->inclusionLeadPending = true;
   openEntity->internalEventPtr = NULL;
   openEntity->internalEventEndPtr = NULL;
 
@@ -7647,6 +7695,97 @@ processEntity(XML_Parser parser, ENTITY *entity, bool betweenDecl,
   if (type == ENTITY_INTERNAL) {
     triggerReenter(parser);
   }
+  return XML_ERROR_NONE;
+}
+
+/* XML 1.0 section 4.4.8: a parameter entity included in the DTD (not in an
+   entity value; that is 4.4.5 and uses ENTITY_VALUE) is wrapped in one leading
+   and one following space. The spaces have to be in the same buffer as the
+   replacement text, so a value of "%" is a percent token instead of an
+   unclosed one. They are not part of the stored replacement text. */
+static enum XML_Error
+parseParamEntityInclusion(XML_Parser parser, OPEN_INTERNAL_ENTITY *openEntity) {
+  ENTITY *const entity = openEntity->entity;
+  const char *origStart = NULL;
+  size_t origBytes = 0;
+
+  if (entity->textPtr != NULL) {
+    if (entity->textLen > SIZE_MAX / sizeof(XML_Char))
+      return XML_ERROR_NO_MEMORY;
+    origStart = (const char *)entity->textPtr;
+    origBytes = entity->textLen * sizeof(XML_Char);
+  } else if (entity->textLen != 0) {
+    return XML_ERROR_UNEXPECTED_STATE;
+  }
+  if (entity->processed > origBytes)
+    return XML_ERROR_UNEXPECTED_STATE;
+
+  const size_t remainBytes = origBytes - entity->processed;
+  const bool includeLead
+      = (entity->processed == 0 && openEntity->inclusionLeadPending);
+  const size_t leadBytes = includeLead ? sizeof(XML_Char) : 0;
+  const size_t trailBytes = sizeof(XML_Char);
+  if (remainBytes > SIZE_MAX - leadBytes - trailBytes)
+    return XML_ERROR_NO_MEMORY;
+
+  char *const buf = MALLOC(parser, leadBytes + remainBytes + trailBytes);
+  if (buf == NULL)
+    return XML_ERROR_NO_MEMORY;
+
+  const XML_Char space = (XML_Char)0x20;
+  if (includeLead)
+    memcpy(buf, &space, sizeof(XML_Char));
+  if (remainBytes > 0)
+    memcpy(buf + leadBytes, origStart + entity->processed, remainBytes);
+  memcpy(buf + leadBytes + remainBytes, &space, sizeof(XML_Char));
+
+  const char *const bufEnd = buf + leadBytes + remainBytes + trailBytes;
+  const char *next = buf;
+  const int tok = XmlPrologTok(parser->m_internalEncoding, buf, bufEnd, &next);
+  const PE_INCLUSION_PAD savedPad = parser->m_peInclusionPad;
+  parser->m_peInclusionPad.buf = buf;
+  parser->m_peInclusionPad.bufEnd = bufEnd;
+  parser->m_peInclusionPad.text = buf + leadBytes;
+  parser->m_peInclusionPad.textEnd = buf + leadBytes + remainBytes;
+  const enum XML_Error result
+      = doProlog(parser, parser->m_internalEncoding, buf, bufEnd, tok, next,
+                 &next, XML_FALSE, XML_FALSE, XML_ACCOUNT_ENTITY_EXPANSION);
+  parser->m_peInclusionPad = savedPad;
+
+  openEntity->internalEventPtr = NULL;
+  openEntity->internalEventEndPtr = NULL;
+
+  if (result != XML_ERROR_NONE) {
+    FREE(parser, buf);
+    return result;
+  }
+
+  assert(next != NULL);
+  assert(next >= buf && next <= bufEnd);
+
+  const size_t consumed = (size_t)(next - buf);
+  if (includeLead && consumed >= leadBytes)
+    openEntity->inclusionLeadPending = false;
+
+  size_t origAdvance = 0;
+  if (consumed > leadBytes)
+    origAdvance = consumed - leadBytes;
+  if (origAdvance > remainBytes)
+    origAdvance = remainBytes;
+
+  const bool suspendedOrReenter
+      = (parser->m_parsingStatus.parsing == XML_SUSPENDED
+         || (parser->m_parsingStatus.parsing == XML_PARSING
+             && parser->m_reenter));
+  if (next != bufEnd && suspendedOrReenter) {
+    entity->processed += origAdvance;
+    FREE(parser, buf);
+    return XML_ERROR_NONE;
+  }
+
+  FREE(parser, buf);
+  entity->hasMore = false;
+  triggerReenter(parser);
   return XML_ERROR_NONE;
 }
 
@@ -7668,32 +7807,27 @@ internalEntityProcessor(XML_Parser parser, const char *s, const char *end,
 
   // This will return early
   if (entity->hasMore) {
+    if (entity->is_param)
+      return parseParamEntityInclusion(parser, openEntity);
+
     textStart = ((const char *)entity->textPtr) + entity->processed;
     textEnd = (const char *)(entity->textPtr + entity->textLen);
     /* Set a safe default value in case 'next' does not get set */
     next = textStart;
 
-    if (entity->is_param) {
-      int tok
-          = XmlPrologTok(parser->m_internalEncoding, textStart, textEnd, &next);
-      result = doProlog(parser, parser->m_internalEncoding, textStart, textEnd,
-                        tok, next, &next, XML_FALSE, XML_FALSE,
-                        XML_ACCOUNT_ENTITY_EXPANSION);
-    } else {
-      if (entity->insideCdata) {
-        const char *start = textStart;
-        result = doCdataSection(parser, parser->m_internalEncoding, &start,
-                                textEnd, &next, XML_FALSE,
-                                XML_ACCOUNT_ENTITY_EXPANSION);
-        if (start) { // i.e. CDATA end reached
-          entity->insideCdata = false;
-          triggerReenter(parser);
-        }
-      } else
-        result = doContent(parser, openEntity->startTagLevel,
-                           parser->m_internalEncoding, textStart, textEnd,
+    if (entity->insideCdata) {
+      const char *start = textStart;
+      result
+          = doCdataSection(parser, parser->m_internalEncoding, &start, textEnd,
                            &next, XML_FALSE, XML_ACCOUNT_ENTITY_EXPANSION);
-    }
+      if (start) { // i.e. CDATA end reached
+        entity->insideCdata = false;
+        triggerReenter(parser);
+      }
+    } else
+      result = doContent(parser, openEntity->startTagLevel,
+                         parser->m_internalEncoding, textStart, textEnd, &next,
+                         XML_FALSE, XML_ACCOUNT_ENTITY_EXPANSION);
 
     if (result != XML_ERROR_NONE)
       return result;
@@ -8402,6 +8536,16 @@ callDefaultHandler(XML_Parser parser, const XML_Char *s, size_t len) {
 static void
 reportDefault(XML_Parser parser, const ENCODING *enc, const char *s,
               const char *end) {
+  /* Drop the synthetic inclusion spaces. A token may cover both a real
+     character and a padding space (the "%" case); report only the real part. */
+  {
+    const char *from = s;
+    const char *to = end;
+    if (! clipPeInclusionPadding(parser, &from, &to))
+      return;
+    s = from;
+    end = to;
+  }
   if (MUST_CONVERT(enc, s)) {
     enum XML_Convert_Result convert_res;
     const char **eventPP;

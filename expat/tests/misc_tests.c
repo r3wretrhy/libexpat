@@ -27,6 +27,7 @@
    Copyright (c) 2026      Junki Lee <junkilee80@gmail.com>
    Copyright (c) 2026      Pu Cheng <geekshampoo@qq.com>
    Copyright (c) 2026      Basheer Al-Jarrah <basheermazari4@gmail.com>
+   Copyright (c) 2026      Zhaoqi Xu <lzy00419@outlook.com>
    Licensed under the MIT license:
 
    Permission is  hereby granted,  free of charge,  to any  person obtaining
@@ -1997,6 +1998,51 @@ START_TEST(test_misc_nested_element_false_positive) {
 }
 END_TEST
 
+/* A parameter entity whose replacement text is "%" can stand in for the "%"
+   that introduces a parameter-entity declaration. The included text is wrapped
+   in spaces, and the general entity value does not gain those spaces. */
+START_TEST(test_misc_param_entity_percent_in_decl) {
+  const char *const doc = "<!DOCTYPE root SYSTEM 't.dtd'>\n"
+                          "<root>&abc;</root>\n";
+  const char *const dtds[] = {
+      "<!ENTITY % percent \"&#x25;\">\n"
+      "<!ENTITY %percent; def \"ghi\">\n"
+      "<!ENTITY abc \"%def;\">\n"
+      "<!ELEMENT root (#PCDATA)>\n",
+      "<!ENTITY % percent \"&#x25;\">\n"
+      "<!ENTITY%percent;def \"ghi\">\n"
+      "<!ENTITY abc \"%def;\">\n"
+      "<!ELEMENT root (#PCDATA)>\n",
+      "<!ENTITY % n \"root\">\n"
+      "<!ELEMENT %n; (#PCDATA)>\n"
+      "<!ENTITY abc \"ghi\">\n",
+      "<!ENTITY % def \"ghi\">\n"
+      "<!ENTITY abc \"%def;\">\n"
+      "<!ELEMENT root (#PCDATA)>\n",
+  };
+
+  for (size_t i = 0; i < sizeof(dtds) / sizeof(dtds[0]); i++) {
+    set_subtest("dtd %u", (unsigned)i);
+    CharData storage;
+    CharData_Init(&storage);
+    ExtTest2 test_data = {dtds[i], (int)strlen(dtds[i]), NULL, &storage};
+
+    XML_Parser parser = XML_ParserCreate(NULL);
+    assert_true(parser != NULL);
+    XML_SetParamEntityParsing(parser, XML_PARAM_ENTITY_PARSING_ALWAYS);
+    XML_SetExternalEntityRefHandler(parser, external_entity_loader2);
+    XML_SetUserData(parser, &test_data);
+    XML_SetCharacterDataHandler(parser, ext2_accumulate_characters);
+
+    if (XML_Parse_SINGLE_BYTES(parser, doc, (int)strlen(doc), XML_TRUE)
+        != XML_STATUS_OK)
+      xml_failure(parser);
+    CharData_CheckXMLChars(&storage, XCS("ghi"));
+    XML_ParserFree(parser);
+  }
+}
+END_TEST
+
 void
 make_miscellaneous_test_case(Suite *s) {
   TCase *tc_misc = tcase_create("miscellaneous tests");
@@ -2059,4 +2105,6 @@ make_miscellaneous_test_case(Suite *s) {
   tcase_add_test(tc_misc, test_misc_shared_dtd_robustness_linear);
   tcase_add_test(tc_misc, test_misc_shared_dtd_robustness_tree);
   tcase_add_test(tc_misc, test_misc_nested_element_false_positive);
+  tcase_add_test__ifdef_xml_dtd(tc_misc,
+                                test_misc_param_entity_percent_in_decl);
 }
